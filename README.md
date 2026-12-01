@@ -74,7 +74,10 @@ print(result.summary())
   configuration, with the upgrades rejected so far, and reused by later runs, also with other queries. A new `version=`, or a change to
   the agents, their wiring or descriptions, or the model pool, asks again; so does `reuse=False`.
   `n_initial=3` asks the LLM 3 independent times for the first reading and averages the shares;
-  a group is kept if more than half named it. `estimator.initial_readings` keeps the raw readings
+  a group is kept if more than half named it. Each of those readings is shown its own failed
+  traces: with 60 or more failures the three see 20 different ones each; with between 21 and 59
+  each still sees 20, and every failure is shown to the readings equally often (within one); with
+  20 or fewer all three see all of them. `estimator.initial_readings` keeps the raw readings
   (`None` once reused from the cache, or with `n_initial=1`), and the combined `reason` notes any
   agent whose shares spread by 10 or more points, and any group not named by every reading.
   Groups are locked in at that first reading: later updates keep re-estimating shares, but the

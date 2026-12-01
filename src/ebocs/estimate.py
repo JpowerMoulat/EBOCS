@@ -140,6 +140,8 @@ class LLMLoadEstimator:
     cache: stores each usable reading, keyed by the pipeline and the current configuration, so a later run with the same pipeline reuses it. Keep the search's cache here to survive restarts.
     reuse: False asks the LLM again and overwrites the stored reading.
     n_initial: independent LLM calls to average for the first reading (see `combine_readings`).
+         Each call is shown its own `n_traces` failed traces, as different from the other calls'
+         as the number of failures allows.
          The combined reading is what the search uses, and it is cached with the raw readings;
          `initial_readings` keeps the raw ones for inspection (None after a reading reused from
          the cache, or when `n_initial` is 1).
@@ -168,9 +170,11 @@ class LLMLoadEstimator:
 
     def initial(self, ctx: EstimateContext) -> LoadEstimate:
         parts = [INSTRUCTIONS, "## The pipeline", ctx.pipeline.describe()]
-        if self.read_start_traces:
-            parts += self._current(ctx)
-        reading, readings, reused = self._reading("\n\n".join(parts), ctx, n=self.n_initial, record=True)
+        if self.read_start_traces:               # one prompt per reading, each with its own failed traces
+            prompts = ["\n\n".join(parts + self._current(ctx, sample)) for sample in self._samples(ctx.failed, self.n_initial)]
+        else:
+            prompts = ["\n\n".join(parts)] * self.n_initial
+        reading, readings, reused = self._reading(prompts, ctx, record=True)
         if reading is None:
             names = ctx.pipeline.names
             reading = LoadEstimate({a: 100 / len(names) for a in names}, [], "no usable reply: equal shares")
@@ -186,7 +190,7 @@ class LLMLoadEstimator:
         if rejected:
             parts += ["## Rejected in this configuration", f"{', '.join(rejected)}. Every upgrade tried so far from this configuration fell short, so consider whether any of these agents could help only when upgraded together."]
         parts += self._current(ctx)
-        reading, readings, reused = self._reading("\n\n".join(parts), ctx)
+        reading, readings, reused = self._reading(["\n\n".join(parts)], ctx)
         result = current if reading is None else LoadEstimate(blend(current.shares, reading.shares, self.weight), current.groups, reading.reason)  # groups are locked in at `initial`; this reading's groups are not adopted
         self._report("recheck" if rejected else "update", ctx, readings, reused, result, 1, current)
         return result
@@ -203,12 +207,18 @@ class LLMLoadEstimator:
         self.on_estimate(info)
 
     # --- prompt parts ---
-    def _current(self, ctx: EstimateContext) -> list[str]:
+    def _samples(self, failed: Sequence, n: int) -> list[list]:  # `n_traces` random failed traces for each of `n` readings, spread so the readings share as few as possible: none while there are enough failures for all of them, else every failure is dealt out equally often (within one). With at most `n_traces` failures every reading gets them all
+        pool = self.rng.sample(failed, min(len(failed), n * self.n_traces))
+        size = min(self.n_traces, len(pool))
+        return [[pool[(k * size + i) % len(pool)] for i in range(size)] for k in range(n)]
+
+    def _current(self, ctx: EstimateContext, sample: Sequence | None = None) -> list[str]:  # The current configuration and `sample` of its failed traces, a new random one by default
         p = ctx.pipeline
         acc = 1 - len(ctx.failed) / max(1, len(ctx.traces))
         cfg = ", ".join(f"{a}={m}" for a, m in zip(p.names, ctx.config))
         failed = ctx.failed
-        sample = self.rng.sample(failed, min(self.n_traces, len(failed)))
+        if sample is None:
+            sample = self._samples(failed, 1)[0]
         out = ["## Current configuration", f"{cfg}. Accuracy on the training queries: {100 * acc:.1f}%.",
                f"## {len(sample)} of its {len(failed)} failed queries"]
         for k, t in enumerate(sample, 1):
@@ -233,8 +243,11 @@ class LLMLoadEstimator:
     def llm_calls(self) -> int:  # Calls really made to the LLM: retries count, reused readings do not
         return len(self.prompts)
 
-    def _reading(self, prompt: str, ctx: EstimateContext, n: int = 1, record: bool = False) -> tuple[LoadEstimate | None, list[LoadEstimate], bool]:  # (reading, the individual readings it was made from, whether it came from the cache): a stored reading for this pipeline and configuration, or `n` new ones from the LLM averaged together; a reply that cannot be parsed is not stored, and if none parse there is no reading at all. `record` keeps the raw readings on `self.initial_readings` (only `initial()` passes it, so a later `update()` call never overwrites it)
+    def _reading(self, prompts: Sequence[str], ctx: EstimateContext, record: bool = False) -> tuple[LoadEstimate | None, list[LoadEstimate], bool]:  # (reading, the individual readings it was made from, whether it came from the cache): a stored reading for this pipeline and configuration, or one new one from the LLM per prompt, averaged together; a reply that cannot be parsed is not stored, and if none parse there is no reading at all. `record` keeps the raw readings on `self.initial_readings` (only `initial()` passes it, so a later `update()` call never overwrites it)
+        n = len(prompts)
         key = _estimate_key(ctx.pipeline, ctx.config, _rejected_here(ctx))
+        if len(set(prompts)) > 1:                # readings of different traces are not interchangeable with stored readings of one sample
+            key += f":spread{n}"
         if self.cache is not None and self.reuse:
             stored = self.cache.get_estimate(key)
             if stored is not None:
@@ -243,7 +256,7 @@ class LLMLoadEstimator:
                     self.initial_readings = None
                 data = json.loads(stored)
                 return _from_json(data), [_from_json(r) for r in data.get("readings", [])], True  # readings stored before they were kept have none
-        readings = [r for r in (self._ask(prompt, ctx.pipeline) for _ in range(n)) if r is not None]
+        readings = [r for r in (self._ask(prompt, ctx.pipeline) for prompt in prompts) if r is not None]
         if record:
             self.initial_readings = readings if n > 1 else None
         if not readings:
